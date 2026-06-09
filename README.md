@@ -44,15 +44,28 @@ psql -d postgres -c "ALTER ROLE postgres WITH PASSWORD 'postgres';"
 
 ### Windows
 
-1. Скачать инсталлятор с https://www.postgresql.org/download/windows/ — поставить с дефолтными опциями. Запомнить пароль суперпользователя `postgres`.
-2. Открыть **SQL Shell (psql)** из меню Пуск, ввести пароль, выполнить:
+1. Скачать инсталлятор с https://www.postgresql.org/download/windows/ и поставить с дефолтными опциями. Запомнить пароль суперпользователя `postgres`.
+2. Создать БД `studs`. Два способа:
+
+   **Через SQL Shell (psql)** из меню Пуск — нажать Enter на всех промптах кроме пароля, потом:
    ```sql
    CREATE DATABASE studs;
+   \q
    ```
+
+   **Через cmd / PowerShell** (psql должен быть в `PATH`, обычно
+   `C:\Program Files\PostgreSQL\16\bin`):
+   ```bat
+   psql -U postgres -c "CREATE DATABASE studs;"
+   ```
+
 3. При запуске сервера передать пароль через `DB_PASSWORD` (см. ниже).
 
-Если psql не виден из обычного `cmd`/PowerShell — добавить
-`C:\Program Files\PostgreSQL\16\bin` в `PATH`.
+Если psql не виден из cmd/PowerShell:
+```powershell
+$env:Path += ";C:\Program Files\PostgreSQL\16\bin"
+```
+(на постоянной основе — через «Изменение переменных среды» в свойствах системы).
 
 ## 2. Сборка
 
@@ -82,15 +95,24 @@ SERVER_PORT=5555 \
 java -cp "server/target/server-1.0.0.jar:server/target/lib/*" lab6.server.ServerMain
 ```
 
-### Windows (PowerShell)
+### Windows — PowerShell
 
 ```powershell
-$env:DB_PASSWORD="postgres"
-$env:SERVER_PORT="5555"
+$env:DB_PASSWORD = "postgres"
+$env:SERVER_PORT = "5555"
 java -cp "server/target/server-1.0.0.jar;server/target/lib/*" lab6.server.ServerMain
 ```
 
+### Windows — cmd.exe
+
+```bat
+set DB_PASSWORD=postgres
+set SERVER_PORT=5555
+java -cp "server\target\server-1.0.0.jar;server\target\lib\*" lab6.server.ServerMain
+```
+
 > На Windows разделитель classpath — `;`, на macOS/Linux — `:`.
+> Кавычки в `set` ставить не нужно — иначе они попадут в значение переменной.
 
 В логе должно появиться:
 ```
@@ -116,11 +138,20 @@ SERVER_HOST=localhost SERVER_PORT=5555 \
 java -cp "client/target/client-1.0.0.jar:client/target/lib/*" lab6.client.ClientMain
 ```
 
-### Windows (PowerShell)
+### Windows — PowerShell
 
 ```powershell
-$env:SERVER_PORT="5555"
+$env:SERVER_HOST = "localhost"
+$env:SERVER_PORT = "5555"
 java -cp "client/target/client-1.0.0.jar;client/target/lib/*" lab6.client.ClientMain
+```
+
+### Windows — cmd.exe
+
+```bat
+set SERVER_HOST=localhost
+set SERVER_PORT=5555
+java -cp "client\target\client-1.0.0.jar;client\target\lib\*" lab6.client.ClientMain
 ```
 
 При старте клиент попросит выбрать `login` или `register`. После авторизации
@@ -197,8 +228,24 @@ psql -U postgres -d studs -c "SELECT * FROM users;"
 
 ### Через psql (Windows)
 
-Открыть **SQL Shell (psql)** из меню Пуск, ответить на промпты (Server `localhost`,
-Database `studs`, Port `5432`, User `postgres`, ввести пароль). Дальше — те же SQL-запросы.
+**SQL Shell (psql)** из меню Пуск: ответить на промпты (Server `localhost`,
+Database `studs`, Port `5432`, User `postgres`, ввести пароль) — затем те же SQL-запросы,
+что и для macOS.
+
+Из cmd / PowerShell (если psql в `PATH`):
+```bat
+psql -U postgres -d studs
+psql -U postgres -d studs -c "SELECT id, name, owner_login FROM cities;"
+psql -U postgres -d studs -c "SELECT * FROM users;"
+```
+Пароль будет запрошен интерактивно. Чтобы не вводить его каждый раз, можно задать
+переменную окружения `PGPASSWORD`:
+```powershell
+$env:PGPASSWORD = "postgres"
+```
+```bat
+set PGPASSWORD=postgres
+```
 
 ### GUI
 
