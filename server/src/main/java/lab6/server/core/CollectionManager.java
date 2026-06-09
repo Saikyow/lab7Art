@@ -3,124 +3,150 @@ package lab6.server.core;
 import lab6.common.model.City;
 import lab6.common.model.CityData;
 import lab6.common.model.StandardOfLiving;
+import lab6.server.db.CityRepository;
 
 import java.time.ZonedDateTime;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.function.Predicate;
 
 /**
  * Управляет коллекцией городов на стороне сервера.
- * <p>Использует {@link LinkedHashSet} (по требованию ТЗ). Все операции над коллекцией
- * реализованы через Stream API + лямбды. Назначает автоматически генерируемые
- * поля {@code id} и {@code creationDate}.
+ * <p>Хранит {@link ConcurrentHashMap} по {@code id} — потокобезопасный аналог из
+ * {@link java.util.concurrent}. Все модификации проходят через {@link CityRepository}:
+ * память обновляется только после успешного апдейта БД (требование ТЗ ЛР7).
+ * Чтение работает строго по памяти.
+ * <p>Контроль владения реализован на стороне репозитория ({@code WHERE owner_login = ?}),
+ * менеджер сверяет результат и снимает запись из памяти. Для команд массового удаления
+ * (clear, remove_greater, remove_lower) используется два прохода: сначала отбор кандидатов
+ * по памяти с фильтром «свой объект», затем DELETE RETURNING id в БД,
+ * затем чистка памяти ровно по тем id, которые БД подтвердила удалёнными.
  */
 public final class CollectionManager {
-    private final LinkedHashSet<City> cities = new LinkedHashSet<>();
-    private final ZonedDateTime initializationTime = ZonedDateTime.now();
-    private int nextId = 1;
 
-    /**
-     * Инициализирует менеджер списком городов из файла.
-     * Назначает {@code nextId} как максимальный + 1.
-     */
-    public void initialize(Collection<City> initial) {
-        cities.clear();
-        cities.addAll(initial);
-        nextId = cities.stream().mapToInt(City::getId).max().orElse(0) + 1;
+    private final ConcurrentMap<Integer, City> cities = new ConcurrentHashMap<>();
+    private final CityRepository repository;
+    private final ZonedDateTime initializationTime = ZonedDateTime.now();
+
+    public CollectionManager(CityRepository repository) {
+        this.repository = repository;
     }
 
-    /** @return снимок коллекции, отсортированный по координатам (местоположению) */
+    /** Заполняет память актуальной коллекцией из БД (вызывается при старте сервера). */
+    public void initialize(Collection<City> initial) {
+        cities.clear();
+        for (City c : initial) cities.put(c.getId(), c);
+    }
+
+    /** @return снимок всей коллекции, отсортированный по координатам */
     public List<City> snapshotByLocation() {
-        return cities.stream()
+        return cities.values().stream()
                 .sorted(Comparator.comparing(City::getCoordinates))
                 .toList();
     }
 
-    /** Добавляет город из пользовательской формы и возвращает его. */
-    public City add(CityData data) {
-        City city = City.of(nextId++, ZonedDateTime.now(), data);
-        cities.add(city);
-        return city;
+    /**
+     * Добавляет город. id выдаёт sequence БД. Память обновляется только при успехе.
+     */
+    public City add(CityData data, String ownerLogin) {
+        City inserted = repository.insert(data, ownerLogin);
+        cities.put(inserted.getId(), inserted);
+        return inserted;
     }
 
     /**
-     * Обновляет город по id — сохраняет исходный {@code creationDate}, заменяет остальное.
-     *
-     * @return {@code true}, если объект найден и обновлён
+     * Результат операции обновления/удаления одного объекта по id.
      */
-    public boolean update(int id, CityData data) {
-        Optional<City> existing = findById(id);
-        if (existing.isEmpty()) return false;
-        City old = existing.get();
-        cities.remove(old);
-        cities.add(City.of(id, old.getCreationDate(), data));
-        return true;
+    public enum SingleResult {
+        OK,
+        NOT_FOUND,
+        FORBIDDEN
     }
 
-    /** @return {@code true}, если объект с указанным id был удалён */
-    public boolean removeById(int id) {
-        return cities.removeIf(c -> c.getId() == id);
+    /**
+     * Обновляет город по id. Если объект принадлежит другому пользователю —
+     * возвращается {@link SingleResult#FORBIDDEN}.
+     */
+    public SingleResult update(int id, CityData data, String ownerLogin) {
+        boolean changed = repository.update(id, data, ownerLogin);
+        if (changed) {
+            City existing = cities.get(id);
+            ZonedDateTime created = existing != null ? existing.getCreationDate() : ZonedDateTime.now();
+            cities.put(id, City.of(id, created, data, ownerLogin));
+            return SingleResult.OK;
+        }
+        return resolveMissOrForbidden(id);
     }
 
-    public void clear() {
-        cities.clear();
+    /** Удаляет город по id с проверкой владельца. */
+    public SingleResult removeById(int id, String ownerLogin) {
+        boolean removed = repository.deleteById(id, ownerLogin);
+        if (removed) {
+            cities.remove(id);
+            return SingleResult.OK;
+        }
+        return resolveMissOrForbidden(id);
+    }
+
+    /** Удаляет все собственные объекты текущего пользователя. */
+    public int clearOwned(String ownerLogin) {
+        List<Integer> removed = repository.deleteAllOwnedBy(ownerLogin);
+        for (Integer id : removed) cities.remove(id);
+        return removed.size();
     }
 
     /**
      * Добавляет город, если он больше максимального по естественному порядку.
+     * id выдаёт sequence — кандидат с временным id используется только для сравнения.
      *
-     * @return {@code true}, если объект был добавлен
+     * @return добавленный город или пустой optional
      */
-    public boolean addIfMax(CityData data) {
-        City candidate = City.of(nextId, ZonedDateTime.now(), data);
-        boolean isMaxOrEmpty = cities.stream()
+    public Optional<City> addIfMax(CityData data, String ownerLogin) {
+        boolean isMaxOrEmpty = cities.values().stream()
                 .max(Comparator.naturalOrder())
-                .map(max -> candidate.compareTo(max) > 0)
+                .map(max -> compareDataAgainst(data, ownerLogin, max) > 0)
                 .orElse(true);
-        if (!isMaxOrEmpty) return false;
-        cities.add(candidate);
-        nextId++;
-        return true;
+        if (!isMaxOrEmpty) return Optional.empty();
+        City inserted = repository.insert(data, ownerLogin);
+        cities.put(inserted.getId(), inserted);
+        return Optional.of(inserted);
     }
 
-    /** @return число удалённых элементов, больших чем {@code threshold} */
-    public int removeGreater(CityData threshold) {
-        City probe = City.of(Integer.MAX_VALUE, ZonedDateTime.now(), threshold);
-        return removeMatching(c -> c.compareTo(probe) > 0);
+    /**
+     * Удаляет принадлежащие пользователю объекты, больше заданного порогового.
+     * @return количество удалённых
+     */
+    public int removeGreaterOwned(CityData threshold, String ownerLogin) {
+        return removeMatchingOwned(c -> compareCityAgainst(c, threshold) < 0, ownerLogin);
     }
 
-    /** @return число удалённых элементов, меньших чем {@code threshold} */
-    public int removeLower(CityData threshold) {
-        City probe = City.of(Integer.MAX_VALUE, ZonedDateTime.now(), threshold);
-        return removeMatching(c -> c.compareTo(probe) < 0);
+    /**
+     * Удаляет принадлежащие пользователю объекты, меньше заданного порогового.
+     */
+    public int removeLowerOwned(CityData threshold, String ownerLogin) {
+        return removeMatchingOwned(c -> compareCityAgainst(c, threshold) > 0, ownerLogin);
     }
 
-    /** @return любой город с минимальным значением {@code name} (без учёта регистра) */
     public Optional<City> minByName() {
-        return cities.stream().min(Comparator.comparing(City::getName, String.CASE_INSENSITIVE_ORDER));
+        return cities.values().stream()
+                .min(Comparator.comparing(City::getName, String.CASE_INSENSITIVE_ORDER));
     }
 
-    /** @return города с {@code timezone}, равным указанному, отсортированные по местоположению */
     public List<City> filterByTimezone(double timezone) {
-        return cities.stream()
+        return cities.values().stream()
                 .filter(c -> Double.compare(c.getTimezone(), timezone) == 0)
                 .sorted(Comparator.comparing(City::getCoordinates))
                 .toList();
     }
 
-    /**
-     * @return города с {@code standardOfLiving}, строго меньшим указанного,
-     *         отсортированные по местоположению. {@code null} значения не попадают в результат.
-     */
     public List<City> filterLessThanStandardOfLiving(StandardOfLiving threshold) {
         Predicate<City> below = c -> c.getStandardOfLiving() != null
                 && c.getStandardOfLiving().ordinal() < threshold.ordinal();
-        return cities.stream()
+        return cities.values().stream()
                 .filter(below)
                 .sorted(Comparator.comparing(City::getCoordinates))
                 .toList();
@@ -142,18 +168,30 @@ public final class CollectionManager {
         return initializationTime;
     }
 
-    /** @return оборонительная копия для сохранения в файл */
-    public List<City> snapshotForPersistence() {
-        return new ArrayList<>(cities);
+    private SingleResult resolveMissOrForbidden(int id) {
+        return repository.countById(id) == 0 ? SingleResult.NOT_FOUND : SingleResult.FORBIDDEN;
     }
 
-    private Optional<City> findById(int id) {
-        return cities.stream().filter(c -> c.getId() == id).findFirst();
+    private int removeMatchingOwned(Predicate<City> threshold, String ownerLogin) {
+        List<Integer> candidates = cities.values().stream()
+                .filter(c -> ownerLogin.equals(c.getOwnerLogin()))
+                .filter(threshold)
+                .map(City::getId)
+                .toList();
+        if (candidates.isEmpty()) return 0;
+        List<Integer> actuallyRemoved = repository.deleteOwnedIds(ownerLogin, candidates);
+        for (Integer id : actuallyRemoved) cities.remove(id);
+        return actuallyRemoved.size();
     }
 
-    private int removeMatching(Predicate<City> predicate) {
-        int sizeBefore = cities.size();
-        cities.removeIf(predicate);
-        return sizeBefore - cities.size();
+    private int compareDataAgainst(CityData data, String ownerLogin, City other) {
+        City probe = City.of(Integer.MAX_VALUE, ZonedDateTime.now(), data, ownerLogin);
+        return probe.compareTo(other);
+    }
+
+    /** Сравнивает существующий город с пороговым «как будто это новый». */
+    private int compareCityAgainst(City city, CityData threshold) {
+        City probe = City.of(Integer.MAX_VALUE, city.getCreationDate(), threshold, city.getOwnerLogin());
+        return city.compareTo(probe);
     }
 }

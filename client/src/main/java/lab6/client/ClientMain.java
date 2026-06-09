@@ -11,31 +11,28 @@ import lab6.common.model.City;
 import lab6.common.model.CityData;
 import lab6.common.model.StandardOfLiving;
 import lab6.common.net.CommandName;
+import lab6.common.net.Credentials;
 import lab6.common.net.Request;
 import lab6.common.net.Response;
 
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.List;
 
 /**
- * Точка входа клиентского приложения.
- * <p>Параметры окружения:
- * <ul>
- *     <li>{@code SERVER_HOST} (по умолчанию {@code localhost});</li>
- *     <li>{@code SERVER_PORT} (по умолчанию {@code 5444}).</li>
- * </ul>
- * <p>Цикл:
- * <ol>
- *     <li>читает строку из {@link InputSource},</li>
- *     <li>парсит имя команды и её аргументы,</li>
- *     <li>при необходимости запрашивает у пользователя объект {@code City},</li>
- *     <li>формирует {@link Request}, отправляет на сервер с поддержкой повторных попыток,</li>
- *     <li>печатает результат.</li>
- * </ol>
+ * Точка входа клиентского приложения (ЛР7).
+ * <p>При старте клиент спрашивает у пользователя логин и пароль — либо регистрирует
+ * нового, либо авторизует существующего. После успешной аутентификации все запросы
+ * автоматически снабжаются {@link Credentials}, и сервер заново сверяет их с БД
+ * на каждый запрос.
+ * <p>Параметры окружения: {@code SERVER_HOST} (по умолчанию {@code localhost}),
+ * {@code SERVER_PORT} (по умолчанию {@code 5444}).
  */
 public final class ClientMain {
 
@@ -43,9 +40,12 @@ public final class ClientMain {
     private static final int MAX_RETRIES = 5;
 
     private final PrintStream out = System.out;
+    private final BufferedReader stdin =
+            new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
     private final TcpClient client;
     private final CityFormReader formReader;
     private final ArrayDeque<Path> scriptStack = new ArrayDeque<>();
+    private Credentials credentials;
     private boolean running = true;
 
     private ClientMain(TcpClient client) {
@@ -62,12 +62,77 @@ public final class ClientMain {
     }
 
     private void run() {
-        out.println("Чтобы увидеть список команд, наберите help.");
+        out.println("Клиент ЛР7. Сначала нужно зарегистрироваться или войти.");
+        if (!authenticateLoop()) {
+            out.println("Не удалось авторизоваться. Завершение.");
+            return;
+        }
+        out.println("Добро пожаловать, " + credentials.getLogin() + ". Наберите help для списка команд.");
         try (InputSource source = new ConsoleInput()) {
             loop(source);
         } catch (IOException e) {
             out.println("Ошибка ввода: " + e.getMessage());
         }
+    }
+
+    private boolean authenticateLoop() {
+        while (true) {
+            out.print("Введите 'login' или 'register' (или 'exit'): ");
+            String line;
+            try {
+                line = stdin.readLine();
+            } catch (IOException e) {
+                out.println("Ошибка ввода: " + e.getMessage());
+                return false;
+            }
+            if (line == null) return false;
+            String action = line.trim().toLowerCase();
+            if (action.equals("exit")) return false;
+            if (!action.equals("login") && !action.equals("register")) {
+                out.println("Неизвестное действие.");
+                continue;
+            }
+            Credentials creds = promptCredentials();
+            if (creds == null) return false;
+            CommandName command = action.equals("login") ? CommandName.LOGIN : CommandName.REGISTER;
+            Response response = sendWithRetry(Request.simple(command, creds));
+            if (response == null) {
+                out.println("Сервер недоступен.");
+                return false;
+            }
+            out.println("[" + response.getStatus() + "] " + response.getMessage());
+            if (response.isOk()) {
+                this.credentials = creds;
+                return true;
+            }
+        }
+    }
+
+    private Credentials promptCredentials() {
+        try {
+            out.print("Логин: ");
+            String login = stdin.readLine();
+            if (login == null) return null;
+            String password = readPassword();
+            return new Credentials(login.trim(), password);
+        } catch (IOException e) {
+            out.println("Ошибка ввода: " + e.getMessage());
+            return null;
+        } catch (IllegalArgumentException ex) {
+            out.println("Некорректно: " + ex.getMessage());
+            return null;
+        }
+    }
+
+    private String readPassword() throws IOException {
+        java.io.Console console = System.console();
+        if (console != null) {
+            char[] chars = console.readPassword("Пароль: ");
+            return chars == null ? "" : new String(chars);
+        }
+        out.print("Пароль: ");
+        String line = stdin.readLine();
+        return line == null ? "" : line;
     }
 
     private void loop(InputSource source) throws IOException {
@@ -103,31 +168,31 @@ public final class ClientMain {
         switch (cmd) {
             case EXIT -> { running = false; out.println("Выход."); }
             case EXECUTE_SCRIPT -> runScript(args);
-            case HELP -> sendAndPrint(Request.simple(CommandName.HELP));
-            case INFO -> sendAndPrint(Request.simple(CommandName.INFO));
-            case SHOW -> sendAndPrint(Request.simple(CommandName.SHOW));
-            case CLEAR -> sendAndPrint(Request.simple(CommandName.CLEAR));
-            case MIN_BY_NAME -> sendAndPrint(Request.simple(CommandName.MIN_BY_NAME));
-            case ADD -> sendAndPrint(Request.withCity(CommandName.ADD, formReader.readCityData(source)));
-            case ADD_IF_MAX -> sendAndPrint(Request.withCity(CommandName.ADD_IF_MAX, formReader.readCityData(source)));
-            case REMOVE_GREATER -> sendAndPrint(Request.withCity(CommandName.REMOVE_GREATER, formReader.readCityData(source)));
-            case REMOVE_LOWER -> sendAndPrint(Request.withCity(CommandName.REMOVE_LOWER, formReader.readCityData(source)));
+            case HELP -> sendAndPrint(Request.simple(CommandName.HELP, credentials));
+            case INFO -> sendAndPrint(Request.simple(CommandName.INFO, credentials));
+            case SHOW -> sendAndPrint(Request.simple(CommandName.SHOW, credentials));
+            case CLEAR -> sendAndPrint(Request.simple(CommandName.CLEAR, credentials));
+            case MIN_BY_NAME -> sendAndPrint(Request.simple(CommandName.MIN_BY_NAME, credentials));
+            case ADD -> sendAndPrint(Request.withCity(CommandName.ADD, formReader.readCityData(source), credentials));
+            case ADD_IF_MAX -> sendAndPrint(Request.withCity(CommandName.ADD_IF_MAX, formReader.readCityData(source), credentials));
+            case REMOVE_GREATER -> sendAndPrint(Request.withCity(CommandName.REMOVE_GREATER, formReader.readCityData(source), credentials));
+            case REMOVE_LOWER -> sendAndPrint(Request.withCity(CommandName.REMOVE_LOWER, formReader.readCityData(source), credentials));
             case REMOVE_BY_ID -> {
                 int id = parseRequiredInt(args, "remove_by_id");
-                sendAndPrint(Request.withId(CommandName.REMOVE_BY_ID, id));
+                sendAndPrint(Request.withId(CommandName.REMOVE_BY_ID, id, credentials));
             }
             case UPDATE -> {
                 int id = parseRequiredInt(args, "update");
                 CityData data = formReader.readCityData(source);
-                sendAndPrint(Request.withIdAndCity(CommandName.UPDATE, id, data));
+                sendAndPrint(Request.withIdAndCity(CommandName.UPDATE, id, data, credentials));
             }
             case FILTER_BY_TIMEZONE -> {
                 double tz = parseRequiredDouble(args, "filter_by_timezone");
-                sendAndPrint(Request.withTimezone(CommandName.FILTER_BY_TIMEZONE, tz));
+                sendAndPrint(Request.withTimezone(CommandName.FILTER_BY_TIMEZONE, tz, credentials));
             }
             case FILTER_LESS_THAN_STANDARD_OF_LIVING -> {
                 StandardOfLiving sol = parseRequiredEnum(args);
-                sendAndPrint(Request.withStandardOfLiving(CommandName.FILTER_LESS_THAN_STANDARD_OF_LIVING, sol));
+                sendAndPrint(Request.withStandardOfLiving(CommandName.FILTER_LESS_THAN_STANDARD_OF_LIVING, sol, credentials));
             }
         }
     }

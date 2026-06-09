@@ -7,24 +7,11 @@ import java.util.Objects;
 
 /**
  * Город, хранимый в коллекции.
- * <p>Поля и инварианты — согласно ТЗ ЛР5:
- * <ul>
- *     <li>{@code id} — {@code int} &gt; 0, уникальный, автогенерируется;</li>
- *     <li>{@code name} — не {@code null} и не пустая;</li>
- *     <li>{@code coordinates} — не {@code null};</li>
- *     <li>{@code creationDate} — {@link ZonedDateTime}, автогенерируется;</li>
- *     <li>{@code area} — {@link Double} &gt; 0, не {@code null};</li>
- *     <li>{@code population} — {@link Long} &gt; 0, не {@code null};</li>
- *     <li>{@code metersAboveSeaLevel} — {@code int};</li>
- *     <li>{@code timezone} — {@code double} в диапазоне (-13; 15];</li>
- *     <li>{@code carCode} — {@code int} в диапазоне (0; 1000];</li>
- *     <li>{@code standardOfLiving} — может быть {@code null};</li>
- *     <li>{@code governor} — не {@code null}.</li>
- * </ul>
- * Естественный порядок — по имени, затем по площади (см. {@link #compareTo}).
+ * <p>{@code id} выдаётся БД (sequence). Поле {@code ownerLogin} хранит логин
+ * пользователя, создавшего этот объект — модифицировать объект может только он.
  */
 public final class City implements Serializable, Comparable<City> {
-    private static final long serialVersionUID = 1L;
+    private static final long serialVersionUID = 2L;
 
     private static final Comparator<City> NATURAL = Comparator
             .comparing((City c) -> c.name, String.CASE_INSENSITIVE_ORDER)
@@ -43,13 +30,8 @@ public final class City implements Serializable, Comparable<City> {
     private final int carCode;
     private final StandardOfLiving standardOfLiving;
     private final Human governor;
+    private final String ownerLogin;
 
-    /**
-     * Полный конструктор. Применяется при десериализации из XML и при создании
-     * объекта по пользовательской форме (через {@link #of(int, ZonedDateTime, CityData)}).
-     *
-     * @throws IllegalArgumentException при нарушении любого инварианта
-     */
     public City(int id,
                 String name,
                 Coordinates coordinates,
@@ -60,7 +42,8 @@ public final class City implements Serializable, Comparable<City> {
                 double timezone,
                 int carCode,
                 StandardOfLiving standardOfLiving,
-                Human governor) {
+                Human governor,
+                String ownerLogin) {
         if (id <= 0) throw new IllegalArgumentException("id должен быть больше 0");
         if (name == null || name.trim().isEmpty()) throw new IllegalArgumentException("name не может быть пустым");
         if (coordinates == null) throw new IllegalArgumentException("coordinates не может быть null");
@@ -70,6 +53,7 @@ public final class City implements Serializable, Comparable<City> {
         if (timezone <= -13 || timezone > 15) throw new IllegalArgumentException("timezone должен быть в (-13; 15]");
         if (carCode <= 0 || carCode > 1000) throw new IllegalArgumentException("carCode должен быть в (0; 1000]");
         if (governor == null) throw new IllegalArgumentException("governor не может быть null");
+        if (ownerLogin == null || ownerLogin.isBlank()) throw new IllegalArgumentException("ownerLogin не может быть пустым");
 
         this.id = id;
         this.name = name.trim();
@@ -82,12 +66,13 @@ public final class City implements Serializable, Comparable<City> {
         this.carCode = carCode;
         this.standardOfLiving = standardOfLiving;
         this.governor = governor;
+        this.ownerLogin = ownerLogin;
     }
 
     /**
      * Фабрика: создаёт {@code City} из пользовательской формы и серверных автогенерируемых полей.
      */
-    public static City of(int id, ZonedDateTime creationDate, CityData data) {
+    public static City of(int id, ZonedDateTime creationDate, CityData data, String ownerLogin) {
         return new City(
                 id,
                 data.getName(),
@@ -99,7 +84,8 @@ public final class City implements Serializable, Comparable<City> {
                 data.getTimezone(),
                 data.getCarCode(),
                 data.getStandardOfLiving(),
-                data.getGovernor()
+                data.getGovernor(),
+                ownerLogin
         );
     }
 
@@ -114,6 +100,7 @@ public final class City implements Serializable, Comparable<City> {
     public int getCarCode() { return carCode; }
     public StandardOfLiving getStandardOfLiving() { return standardOfLiving; }
     public Human getGovernor() { return governor; }
+    public String getOwnerLogin() { return ownerLogin; }
 
     @Override
     public int compareTo(City other) {
@@ -145,6 +132,7 @@ public final class City implements Serializable, Comparable<City> {
                 + ", carCode=" + carCode
                 + ", standardOfLiving=" + standardOfLiving
                 + ", governor=" + governor
+                + ", ownerLogin='" + ownerLogin + '\''
                 + '}';
     }
 }

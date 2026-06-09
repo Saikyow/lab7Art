@@ -1,11 +1,13 @@
 package lab6.server;
 
 import lab6.common.model.City;
+import lab6.server.auth.AuthService;
 import lab6.server.commands.CommandDispatcher;
 import lab6.server.core.CollectionManager;
-import lab6.server.io.XmlCityRepository;
-import lab6.server.io.XmlRepositoryException;
-import lab6.server.net.NioServer;
+import lab6.server.db.CityRepository;
+import lab6.server.db.DatabaseManager;
+import lab6.server.db.UserRepository;
+import lab6.server.net.TcpServer;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -13,22 +15,22 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Path;
+import java.sql.SQLException;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Точка входа серверного приложения.
- * <p>Параметры окружения:
+ * Точка входа серверного приложения (ЛР7).
+ * <p>Хранилище — PostgreSQL. Параметры окружения:
  * <ul>
- *     <li>{@code CITIES_FILE} — путь к XML-файлу с коллекцией (обязательно);</li>
- *     <li>{@code SERVER_PORT} — TCP-порт для входящих подключений (по умолчанию 5444).</li>
+ *     <li>{@code DB_URL} (по умолчанию {@code jdbc:postgresql://localhost:5432/studs});</li>
+ *     <li>{@code DB_USER} (по умолчанию {@code postgres});</li>
+ *     <li>{@code DB_PASSWORD};</li>
+ *     <li>{@code SERVER_PORT} (по умолчанию {@code 5444}).</li>
  * </ul>
- * <p>В консоли сервера поддерживаются недоступные клиенту команды:
- * <ul>
- *     <li>{@code save} — сохранить коллекцию в файл;</li>
- *     <li>{@code exit} — сохранить коллекцию и завершить работу.</li>
- * </ul>
+ * При старте схема создаётся при отсутствии, затем коллекция целиком загружается в память.
+ * Read-команды работают только с памятью; write-команды — write-through в БД с обновлением памяти.
+ * <p>Серверные команды консоли: {@code exit} — корректно завершить работу.
  */
 public final class ServerMain {
 
@@ -38,60 +40,44 @@ public final class ServerMain {
     private ServerMain() {}
 
     public static void main(String[] args) {
-        String fileEnv = System.getenv("CITIES_FILE");
-        if (fileEnv == null || fileEnv.isBlank()) {
-            System.err.println("Не задана переменная окружения CITIES_FILE (путь к XML-файлу).");
+        int port = parsePort(System.getenv("SERVER_PORT"));
+
+        DatabaseManager db = new DatabaseManager();
+        try {
+            db.initializeSchema();
+        } catch (SQLException e) {
+            LOG.error("Не удалось инициализировать схему БД: {}", e.getMessage());
             System.exit(1);
             return;
         }
-        Path filePath = Path.of(fileEnv).toAbsolutePath().normalize();
-        int port = parsePort(System.getenv("SERVER_PORT"));
 
-        XmlCityRepository repository = new XmlCityRepository(filePath);
-        CollectionManager manager = new CollectionManager();
-        try {
-            List<City> loaded = repository.load();
-            manager.initialize(loaded);
-            LOG.info("Загружено элементов: {} из {}", loaded.size(), filePath);
-        } catch (XmlRepositoryException e) {
-            LOG.error("Ошибка загрузки коллекции: {}", e.getMessage());
-            LOG.warn("Коллекция инициализирована пустой.");
-            manager.initialize(List.of());
-        }
+        UserRepository userRepository = new UserRepository(db);
+        CityRepository cityRepository = new CityRepository(db);
+        AuthService authService = new AuthService(userRepository);
 
-        CommandDispatcher dispatcher = new CommandDispatcher();
+        CollectionManager manager = new CollectionManager(cityRepository);
+        List<City> loaded = cityRepository.loadAll();
+        manager.initialize(loaded);
+        LOG.info("Загружено элементов из БД в память: {}", loaded.size());
+
+        CommandDispatcher dispatcher = new CommandDispatcher(authService);
         AtomicBoolean keepRunning = new AtomicBoolean(true);
         BufferedReader stdin = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            try {
-                repository.save(manager.snapshotForPersistence());
-                LOG.info("Коллекция сохранена в файл при завершении: {}", filePath);
-            } catch (XmlRepositoryException e) {
-                LOG.error("Не удалось сохранить коллекцию при завершении: {}", e.getMessage());
-            }
-        }));
 
         try {
-            NioServer server = new NioServer(port, manager, dispatcher);
+            TcpServer server = new TcpServer(port, manager, dispatcher);
             LOG.info("Старт сервера на порту {}", port);
-            System.out.println("Серверные команды: save, exit");
-            server.run(keepRunning::get, s -> pollStdin(stdin, manager, repository, keepRunning));
+            System.out.println("Серверные команды: exit");
+            server.run(keepRunning::get, s -> pollStdin(stdin, keepRunning));
         } catch (IOException e) {
             LOG.error("Сервер не смог стартовать: {}", e.getMessage());
             System.exit(2);
         }
     }
 
-    private static void pollStdin(BufferedReader stdin,
-                                  CollectionManager manager,
-                                  XmlCityRepository repository,
-                                  AtomicBoolean keepRunning) {
+    private static void pollStdin(BufferedReader stdin, AtomicBoolean keepRunning) {
         try {
             if (System.in.available() <= 0) return;
-        } catch (IOException ignored) {
-            return;
-        }
-        try {
             String line = stdin.readLine();
             if (line == null) {
                 keepRunning.set(false);
@@ -100,16 +86,6 @@ public final class ServerMain {
             String cmd = line.trim();
             switch (cmd) {
                 case "" -> {}
-                case "save" -> {
-                    try {
-                        repository.save(manager.snapshotForPersistence());
-                        System.out.println("Коллекция сохранена.");
-                        LOG.info("Серверная команда save выполнена.");
-                    } catch (XmlRepositoryException e) {
-                        System.out.println("Ошибка сохранения: " + e.getMessage());
-                        LOG.error("Серверная команда save завершилась ошибкой: {}", e.getMessage());
-                    }
-                }
                 case "exit" -> {
                     LOG.info("Серверная команда exit — инициируется остановка.");
                     keepRunning.set(false);

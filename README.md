@@ -1,229 +1,317 @@
-# Lab6 — Client-Server City Collection Manager
+# Lab7 — Client-Server City Collection Manager
 
-Клиент-серверное приложение для управления коллекцией объектов `City`. Сервер хранит коллекцию в XML-файле, клиент в интерактивном режиме отправляет команды по TCP.
+Клиент-серверное приложение для управления коллекцией городов. Сервер хранит данные
+в **PostgreSQL**, в памяти держит копию (`ConcurrentHashMap`) для быстрых чтений,
+поддерживает регистрацию и авторизацию пользователей (пароли хэшируются **MD2**) и
+обрабатывает запросы многопоточно.
 
-Проект соответствует требованиям ЛР5 (модель, валидация, XML, переменная окружения с путём к файлу) и ЛР6 (разделение на client/server, NIO non-blocking сервер, сериализованный обмен, retry на клиенте, логирование).
+## Возможности
 
-## Архитектура
-
-```
-+-----------------+        TCP (Object Streams)        +-----------------+
-|     Client      |  <------------------------------>  |     Server      |
-|                 |                                    |                 |
-| ConsoleInput    |                                    | NIO Selector    |
-| CityFormReader  |                                    | Acceptor        |
-| TcpClient       |                                    | RequestReader   |
-| ClientMain      |                                    | Dispatcher      |
-+-----------------+                                    | ResponseSender  |
-                                                       | XmlRepository   |
-                                                       | CollectionMgr   |
-                                                       +-----------------+
-                                                              |
-                                                              v
-                                                       +-----------------+
-                                                       |  cities.xml     |
-                                                       +-----------------+
-```
-
-- **common** — общие сериализуемые классы: модель (`City`, `Coordinates`, `Human`, `StandardOfLiving`, `CityData`) и протокол (`Request`, `Response`, `CommandName`).
-- **server** — XML-хранилище, менеджер коллекции (`LinkedHashSet` + Stream API), однопоточный неблокирующий TCP-сервер на `Selector`, диспетчер команд.
-- **client** — построчный ввод команд, парсер форм с подсказками и повтором при ошибке, TCP-клиент с повторами при недоступности сервера.
+- Хранение коллекции в PostgreSQL, id выдаёт sequence БД.
+- Регистрация и авторизация пользователей; логин+пароль передаются с каждым запросом.
+- Модификация только своих объектов; чтение доступно всем авторизованным.
+- Многопоточная обработка: cached pool на чтение, отдельный `Thread` на обработку,
+  cached pool на отправку.
+- Read-команды работают по памяти, write-команды — write-through в БД с обновлением памяти
+  только после успешного коммита.
 
 ## Требования
 
 - JDK 17+
 - Maven 3.8+
+- PostgreSQL 12+
 
-## Сборка
+## 1. Подготовка PostgreSQL
+
+### macOS
 
 ```bash
-cd Lab6
+# установка (если ещё нет)
+brew install postgresql@16
+brew services start postgresql@16
+
+# создаём БД и роль для приложения
+createdb studs
+psql -d postgres -c "CREATE ROLE postgres WITH LOGIN SUPERUSER;"   # если роли ещё нет
+psql -d postgres -c "GRANT ALL PRIVILEGES ON DATABASE studs TO postgres;"
+```
+
+Если для TCP в `pg_hba.conf` требуется пароль:
+```bash
+psql -d postgres -c "ALTER ROLE postgres WITH PASSWORD 'postgres';"
+```
+И запускай сервер с `DB_PASSWORD=postgres ...`.
+
+### Windows
+
+1. Скачать инсталлятор с https://www.postgresql.org/download/windows/ — поставить с дефолтными опциями. Запомнить пароль суперпользователя `postgres`.
+2. Открыть **SQL Shell (psql)** из меню Пуск, ввести пароль, выполнить:
+   ```sql
+   CREATE DATABASE studs;
+   ```
+3. При запуске сервера передать пароль через `DB_PASSWORD` (см. ниже).
+
+Если psql не виден из обычного `cmd`/PowerShell — добавить
+`C:\Program Files\PostgreSQL\16\bin` в `PATH`.
+
+## 2. Сборка
+
+```bash
+cd lab6Art
 mvn clean package -DskipTests
 ```
 
 После сборки появятся:
-- `server/target/server-1.0.0.jar` и зависимости в `server/target/lib/`
-- `client/target/client-1.0.0.jar` и зависимости в `client/target/lib/`
+- `server/target/server-1.0.0.jar` + зависимости в `server/target/lib/`
+- `client/target/client-1.0.0.jar` + зависимости в `client/target/lib/`
 
-## Запуск
+## 3. Запуск сервера
 
-### Сервер (терминал #1)
+### macOS / Linux
 
 ```bash
-cd Lab6
-export CITIES_FILE=$PWD/sample/cities.xml
-export SERVER_PORT=5555
 java -cp "server/target/server-1.0.0.jar:server/target/lib/*" lab6.server.ServerMain
 ```
 
+С нестандартными параметрами:
+```bash
+DB_URL="jdbc:postgresql://localhost:5432/studs" \
+DB_USER="postgres" \
+DB_PASSWORD="postgres" \
+SERVER_PORT=5555 \
+java -cp "server/target/server-1.0.0.jar:server/target/lib/*" lab6.server.ServerMain
+```
+
+### Windows (PowerShell)
+
+```powershell
+$env:DB_PASSWORD="postgres"
+$env:SERVER_PORT="5555"
+java -cp "server/target/server-1.0.0.jar;server/target/lib/*" lab6.server.ServerMain
+```
+
+> На Windows разделитель classpath — `;`, на macOS/Linux — `:`.
+
 В логе должно появиться:
 ```
-INFO  [ServerMain] Загружено элементов: N из ...
-INFO  [NioServer] Сервер слушает порт 5555
-Серверные команды: save, exit
+INFO  Схема БД инициализирована (url=..., user=postgres)
+INFO  Загружено элементов из БД в память: N
+INFO  Сервер слушает порт ...
+Серверные команды: exit
 ```
 
-Команды серверной консоли (недоступны клиенту):
-- `save` — сохранить коллекцию в XML.
-- `exit` — сохранить и завершить работу.
-- `Ctrl-C` — корректное завершение (shutdown hook сохраняет коллекцию).
+Серверная консоль понимает команду `exit` или `Ctrl-C` — корректное завершение.
 
-### Клиент (терминал #2)
+## 4. Запуск клиента
+
+### macOS / Linux
 
 ```bash
-cd Lab6
-export SERVER_HOST=localhost
-export SERVER_PORT=5555
 java -cp "client/target/client-1.0.0.jar:client/target/lib/*" lab6.client.ClientMain
 ```
 
-После старта появится приглашение `>`. Если сервер недоступен — клиент делает 5 попыток с интервалом 2 секунды и продолжает работу (не падает).
+С нестандартным сервером:
+```bash
+SERVER_HOST=localhost SERVER_PORT=5555 \
+java -cp "client/target/client-1.0.0.jar:client/target/lib/*" lab6.client.ClientMain
+```
 
-## Переменные окружения
+### Windows (PowerShell)
 
-| Переменная | Сторона | По умолчанию | Описание |
-|---|---|---|---|
-| `CITIES_FILE` | server | — (обязательно) | путь к XML-файлу с коллекцией |
-| `SERVER_PORT` | server, client | `5444` | TCP-порт |
-| `SERVER_HOST` | client | `localhost` | адрес сервера |
+```powershell
+$env:SERVER_PORT="5555"
+java -cp "client/target/client-1.0.0.jar;client/target/lib/*" lab6.client.ClientMain
+```
 
-## Команды клиента
+При старте клиент попросит выбрать `login` или `register`. После авторизации
+работают обычные команды.
 
-| Команда | Аргументы | Описание |
-|---|---|---|
-| `help` | — | справка по командам |
-| `info` | — | тип коллекции, дата инициализации, число элементов |
-| `show` | — | вывести все элементы (отсортированы по местоположению) |
-| `add` | объект `City` (поля по строкам) | добавить новый элемент |
-| `update` | `id`, затем объект `City` | обновить элемент по id |
-| `remove_by_id` | `id` | удалить элемент по id |
-| `clear` | — | очистить коллекцию |
-| `execute_script` | `file_name` | выполнить скрипт |
-| `exit` | — | завершить работу клиента (без save) |
-| `add_if_max` | объект `City` | добавить, если больше максимального |
-| `remove_greater` | объект `City` | удалить элементы больше заданного |
-| `remove_lower` | объект `City` | удалить элементы меньше заданного |
-| `min_by_name` | — | элемент с минимальным `name` |
-| `filter_by_timezone` | `timezone` | элементы с указанным `timezone` |
-| `filter_less_than_standard_of_living` | `standardOfLiving` | элементы с уровнем жизни ниже заданного |
+## 5. Переменные окружения
 
-## Модель City
+| Переменная     | Сторона        | По умолчанию                            | Описание |
+|----------------|----------------|------------------------------------------|----------|
+| `DB_URL`       | server         | `jdbc:postgresql://localhost:5432/studs` | JDBC URL Postgres |
+| `DB_USER`      | server         | `postgres`                              | имя пользователя БД |
+| `DB_PASSWORD`  | server         | пусто                                   | пароль БД |
+| `SERVER_PORT`  | server, client | `5444`                                  | TCP-порт |
+| `SERVER_HOST`  | client         | `localhost`                             | адрес сервера |
+
+## 6. Команды клиента
+
+| Команда                                | Аргументы           | Кому доступна        |
+|----------------------------------------|---------------------|----------------------|
+| `help`                                 | —                   | авторизованным       |
+| `info`                                 | —                   | авторизованным       |
+| `show`                                 | —                   | авторизованным       |
+| `add`                                  | объект `City`       | авторизованным       |
+| `update`                               | `id`, объект `City` | владельцу объекта    |
+| `remove_by_id`                         | `id`                | владельцу объекта    |
+| `clear`                                | —                   | очищает только свои  |
+| `add_if_max`                           | объект `City`       | авторизованным       |
+| `remove_greater`                       | объект `City`       | свои объекты         |
+| `remove_lower`                         | объект `City`       | свои объекты         |
+| `min_by_name`                          | —                   | авторизованным       |
+| `filter_by_timezone`                   | `timezone`          | авторизованным       |
+| `filter_less_than_standard_of_living`  | `standardOfLiving`  | авторизованным       |
+| `execute_script`                       | `file_name`         | авторизованным       |
+| `exit`                                 | —                   | —                    |
+
+Порядок полей для `add` / `update` (по одной строке):
+
+1. `name`
+2. `coordinates.x` (long > -690)
+3. `coordinates.y` (Float)
+4. `area` (Double > 0)
+5. `population` (Long > 0)
+6. `metersAboveSeaLevel` (int)
+7. `timezone` (double в (-13; 15])
+8. `carCode` (int в (0; 1000])
+9. `standardOfLiving` (пустая строка = null; иначе `NIGHTMARE` / `ULTRA_LOW` / `LOW`)
+10. `governor.name`
+
+## 7. Как посмотреть содержимое БД
+
+### Через psql (macOS / Linux)
+
+```bash
+psql -U postgres -d studs
+```
+
+Внутри:
+```sql
+\dt                                      -- список таблиц
+SELECT * FROM users;                     -- зарегистрированные пользователи (хэши MD2)
+SELECT id, name, owner_login, area, population FROM cities ORDER BY id;
+\x on
+SELECT * FROM cities WHERE owner_login = 'artur';
+\x off
+SELECT last_value FROM city_id_seq;      -- текущее значение sequence
+\q
+```
+
+Однострочники:
+```bash
+psql -U postgres -d studs -c "SELECT id, name, owner_login FROM cities;"
+psql -U postgres -d studs -c "SELECT * FROM users;"
+```
+
+### Через psql (Windows)
+
+Открыть **SQL Shell (psql)** из меню Пуск, ответить на промпты (Server `localhost`,
+Database `studs`, Port `5432`, User `postgres`, ввести пароль). Дальше — те же SQL-запросы.
+
+### GUI
+
+Подойдёт любой клиент:
+- **DBeaver** (кросс-платформенный, бесплатный)
+- **pgAdmin 4** (идёт в составе инсталлятора Windows)
+- **TablePlus** / **DataGrip**
+
+Подключение: host `localhost`, port `5432`, database `studs`, user `postgres`.
+
+## 8. Скрипты `execute_script`
+
+Каждая строка — команда того же вида, что и в интерактивном режиме. Поля `City`
+идут сразу за командой по одной на строку. Пустая строка означает `null`
+(только для `standardOfLiving`). Рекурсивный вызов того же скрипта обнаруживается
+и пропускается.
+
+## 9. Модель City
 
 ```java
 class City {
-    int id;                            // > 0, генерируется сервером
+    int id;                            // > 0, выдаёт sequence БД
     String name;                       // не пустая
     Coordinates coordinates;           // не null
-    ZonedDateTime creationDate;        // генерируется сервером
-    Double area;                       // > 0, не null
-    Long population;                   // > 0, не null
+    ZonedDateTime creationDate;        // выставляет БД (now())
+    Double area;                       // > 0
+    Long population;                   // > 0
     int metersAboveSeaLevel;
     double timezone;                   // (-13; 15]
     int carCode;                       // (0; 1000]
     StandardOfLiving standardOfLiving; // может быть null
     Human governor;                    // не null
+    String ownerLogin;                 // логин создателя
 }
 
-class Coordinates {
-    long x;     // > -690
-    Float y;    // не null
-}
-
-class Human {
-    String name;  // не пустая
-}
-
+class Coordinates { long x;  Float y; }   // x > -690, y != null
+class Human       { String name; }        // name не пустое
 enum StandardOfLiving { NIGHTMARE, ULTRA_LOW, LOW }
 ```
 
-## Скрипты `execute_script`
-
-Каждая строка — команда того же вида, что и в интерактивном режиме. Поля составных объектов (`City`) идут сразу за командой, по одному на строку. Пустая строка означает `null` (для `standardOfLiving`).
-
-Пример (`sample/smoke.txt` в репозитории):
-```
-info
-show
-min_by_name
-filter_by_timezone 3.0
-filter_less_than_standard_of_living LOW
-remove_by_id 2
-show
-exit
-```
-
-Порядок полей при `add` / `update`:
-1. `name`
-2. `coordinates.x`
-3. `coordinates.y`
-4. `area`
-5. `population`
-6. `metersAboveSeaLevel`
-7. `timezone`
-8. `carCode`
-9. `standardOfLiving` (пустая строка = `null`)
-10. `governor.name`
-
-При вложенных `execute_script` детектируется рекурсия и зацикленный скрипт пропускается.
-
-## Формат XML
-
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<cities>
-    <city>
-        <id>1</id>
-        <name>Saint Petersburg</name>
-        <coordinates>
-            <x>100</x>
-            <y>50.5</y>
-        </coordinates>
-        <creationDate>2025-01-01T12:00:00+03:00[Europe/Moscow]</creationDate>
-        <area>1439.0</area>
-        <population>5000000</population>
-        <metersAboveSeaLevel>10</metersAboveSeaLevel>
-        <timezone>3.0</timezone>
-        <carCode>78</carCode>
-        <standardOfLiving>LOW</standardOfLiving>
-        <governor>
-            <name>Ivan</name>
-        </governor>
-    </city>
-</cities>
-```
-
-Чтение — через `java.io.FileReader` (DOM-парсер `javax.xml.parsers`). Запись — через `java.io.FileOutputStream`.
-
-## Структура проекта
+## 10. Архитектура
 
 ```
-Lab6/
-├── pom.xml                       # parent POM
++-----------------+         TCP (Object Streams)            +-----------------+
+|     Client      |  <-------------------------------->     |     Server      |
+|                 |                                          |                 |
+| ConsoleInput    |                                          | ServerSocket    |
+| CityFormReader  |                                          | readPool        |
+| TcpClient       |                                          |   (cached)      |
+| ClientMain      |                                          | worker Thread/  |
+|                 |                                          | sendPool        |
++-----------------+                                          |   (cached)      |
+                                                              |                 |
+                                                              | CommandDispatch |
+                                                              | AuthService     |
+                                                              | CollectionMgr   |
+                                                              |   (CHM)         |
+                                                              | CityRepository  |
+                                                              | UserRepository  |
+                                                              +--------+--------+
+                                                                       |
+                                                                       v
+                                                              +-----------------+
+                                                              |   PostgreSQL    |
+                                                              | users / cities  |
+                                                              | sequence id_seq |
+                                                              +-----------------+
+```
+
+**Многопоточность**:
+- **Чтение запросов** — `Executors.newCachedThreadPool()`, одна задача-цикл на соединение.
+- **Обработка** — каждый запрос обрабатывается в отдельном `new Thread(...)` (требование ТЗ).
+- **Отправка ответа** — второй `Executors.newCachedThreadPool()`. Запись в один сокет
+  синхронизирована (`sendLock` на сессию).
+- **Коллекция** — `ConcurrentHashMap<Integer, City>` (потокобезопасный аналог из
+  `java.util.concurrent`). Память обновляется только после успешного коммита БД.
+
+## 11. Структура проекта
+
+```
+lab6Art/
+├── pom.xml                        # parent POM
 ├── README.md
-├── sample/
-│   ├── cities.xml                # пример коллекции
-│   └── smoke.txt                 # пример скрипта
-├── common/
+├── common/                        # сериализуемые модель и протокол
 │   └── src/main/java/lab6/common/
-│       ├── model/                # City, Coordinates, Human, StandardOfLiving, CityData
-│       └── net/                  # Request, Response, CommandName
+│       ├── model/                 # City, Coordinates, Human, StandardOfLiving, CityData
+│       └── net/                   # Request, Response, CommandName, Credentials
 ├── server/
 │   ├── src/main/java/lab6/server/
 │   │   ├── ServerMain.java
-│   │   ├── core/                 # CollectionManager
-│   │   ├── io/                   # XmlCityRepository
-│   │   ├── commands/             # ServerCommand, CommandDispatcher
-│   │   └── net/                  # NioServer + 4 модуля
+│   │   ├── auth/                  # PasswordHasher (MD2), AuthService
+│   │   ├── db/                    # DatabaseManager, CityRepository, UserRepository
+│   │   ├── core/                  # CollectionManager (ConcurrentHashMap)
+│   │   ├── commands/              # ServerCommand, CommandDispatcher
+│   │   └── net/                   # TcpServer, ClientSession, Framing
 │   └── src/main/resources/
+│       ├── schema.sql             # таблицы и sequence, CREATE IF NOT EXISTS
 │       └── log4j2.xml
 └── client/
     └── src/main/java/lab6/client/
         ├── ClientMain.java
-        ├── input/                # CityFormReader, ClientCommand
-        ├── io/                   # ConsoleInput, ScriptInput, InputSource
-        └── net/                  # TcpClient
+        ├── input/                 # CityFormReader, ClientCommand
+        ├── io/                    # ConsoleInput, ScriptInput, InputSource
+        └── net/                   # TcpClient
 ```
 
-## Логирование
+## 12. Частые проблемы
 
-Серверные события (старт, новые подключения, входящие запросы, отправка ответов, ошибки, остановка) пишутся в `server.log` и stdout через Log4j2. Конфигурация в `server/src/main/resources/log4j2.xml`.
+| Симптом | Что делать |
+|---|---|
+| `Connection refused` у клиента | сервер не запущен или слушает другой порт; проверь `SERVER_PORT` |
+| `password authentication failed for user "postgres"` в логе сервера | задай роли пароль (`ALTER ROLE postgres WITH PASSWORD ...`) и передай его серверу через `DB_PASSWORD` |
+| `database "studs" does not exist` | создай БД: `createdb studs` (mac) или `CREATE DATABASE studs;` (Windows psql) |
+| `role "postgres" does not exist` (mac) | `psql -d postgres -c "CREATE ROLE postgres WITH LOGIN SUPERUSER;"` |
+| Клиент пишет `Сервер недоступен` после нескольких попыток | сервер не отвечает — посмотри `server.log` |
+| `MD2 not supported` | очень старая/урезанная JVM; обнови JDK |

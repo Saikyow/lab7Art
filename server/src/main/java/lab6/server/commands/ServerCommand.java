@@ -6,15 +6,10 @@ import lab6.server.core.CollectionManager;
 
 /**
  * Команда, выполняемая на стороне сервера.
+ * <p>{@code ownerLogin} — логин уже аутентифицированного пользователя; для команд
+ * модификации это владелец, от чьего имени совершается операция.
  */
 @FunctionalInterface
 public interface ServerCommand {
-    /**
-     * Выполнить команду.
-     *
-     * @param request запрос клиента
-     * @param manager менеджер коллекции
-     * @return ответ для отправки клиенту
-     */
-    Response execute(Request request, CollectionManager manager);
+    Response execute(Request request, CollectionManager manager, String ownerLogin);
 }
